@@ -5,6 +5,11 @@ Renders a holiday light show and sends it to three Govee lights over the local n
   - roofline (H805A): LAN "razer" streaming frames, ~20 fps
   - garage (H70A1) and porch (H705D): LAN "ptReal" segment-color packets, ~2 updates/s
 Control and status go through MQTT (Home Assistant MQTT discovery). Starts with Running OFF.
+
+Alert patterns (0.2.0): an "Alert" select (Off, SOS, Police) overrides the show and plays on all three
+lights at full brightness, whether or not Running is on. When the alert ends the show carries on if
+Running is on; otherwise the lights are released and Home Assistant puts them back. An alert stops by
+itself after ALERT_MAX_S as a failsafe.
 """
 import base64
 import datetime
@@ -24,6 +29,10 @@ STATE_PATH = "/data/state.json"
 PFX = "dlabs/show_engine"
 DISC = "homeassistant"
 ROTATION = "Show rotation"
+ALERT_OFF = "Off"
+ALERTS = ["SOS", "Police"]
+ALERT_MAX_S = 3600  # failsafe: an alert stops by itself after 60 minutes
+VERSION = "0.2.0"
 
 
 # --------------------------------------------------------------------------- helpers
@@ -258,6 +267,52 @@ ACTS = [
     ("Finale", a_finale, 0.5, None),
 ]
 ACT_NAMES = [a[0] for a in ACTS]
+
+
+# --------------------------------------------------------------------------- alert patterns
+# SOS in Morse code: dot = 1 unit, dash = 3, gap inside a letter = 1, between letters = 3, between words = 7.
+# Unit 0.4 s, so a dot flashes 1.25 times a second (under the 3 flashes/s guardrail) and one SOS takes 13.6 s.
+MORSE_UNIT = 0.4
+SOS_STEPS = []
+for _letter in ("...", "---", "..."):
+    for _k, _sym in enumerate(_letter):
+        SOS_STEPS.append((True, 1 if _sym == "." else 3))
+        if _k < len(_letter) - 1:
+            SOS_STEPS.append((False, 1))
+    SOS_STEPS.append((False, 3))
+SOS_STEPS[-1] = (False, 7)
+SOS_UNITS = sum(u for _, u in SOS_STEPS)  # 34
+
+
+def sos_on(t):
+    u = (t / MORSE_UNIT) % SOS_UNITS
+    for on, n in SOS_STEPS:
+        if u < n:
+            return on
+        u -= n
+    return False
+
+
+POLICE_RED = (255, 0, 0)
+POLICE_BLUE = (0, 60, 255)
+
+
+def alert_colors(kind, n, t, slow):
+    """Full-brightness alert frame for n zones."""
+    if kind == "SOS":
+        c = WHITE if sos_on(t) else BLACK
+        return [c] * n
+    # Police: left half red, right half blue, taking turns once a second. Roofline (fast) does a
+    # double flash per side (2 flashes/s per side); garage and porch (slow packets) do one long flash.
+    p = t % 1.0
+    if slow:
+        left = p < 0.4
+        right = 0.5 <= p < 0.9
+    else:
+        left = p < 0.12 or 0.2 <= p < 0.32
+        right = 0.5 <= p < 0.62 or 0.7 <= p < 0.82
+    half = n // 2 if n > 1 else 1
+    return [(POLICE_RED if left else BLACK) if k < half else (POLICE_BLUE if right else BLACK) for k in range(n)]
 DEFAULT_IN = {0, 1, 2, 3, 4, 7, 8, 9, 14, 15, 16, 19}
 
 
@@ -338,6 +393,8 @@ class Engine:
         self.act_minutes = 4
         self.porch_countdown = True
         self.in_show = set(DEFAULT_IN)
+        self.alert = None  # "SOS", "Police" or None; never saved, so a restart starts with no alert
+        self.alert_start = time.monotonic()
         self.load()
         self.gov = Govee()
         self.client = None
@@ -389,6 +446,8 @@ class Engine:
         self.dirty = True
 
     def mode(self):
+        if self.alert:
+            return "alert"
         if not self.running:
             return "off"
         return "hold" if self.held is not None else "show"
@@ -396,7 +455,7 @@ class Engine:
     # ---- MQTT
     def device(self):
         return {"identifiers": ["dlabs_show_engine"], "name": "Show Engine", "manufacturer": "DLabs",
-                "model": "Show Engine", "sw_version": "0.1.0"}
+                "model": "Show Engine", "sw_version": VERSION}
 
     def disc(self, comp, oid, cfg):
         cfg.update({"unique_id": f"dlabs_show_engine_{oid}", "device": self.device(),
@@ -409,6 +468,9 @@ class Engine:
         self.disc("select", "act", {"name": "Act", "icon": "mdi:star-shooting",
                                     "command_topic": f"{PFX}/act/set", "state_topic": f"{PFX}/act",
                                     "options": [ROTATION] + ACT_NAMES})
+        self.disc("select", "alert", {"name": "Alert", "icon": "mdi:alarm-light",
+                                      "command_topic": f"{PFX}/alert/set", "state_topic": f"{PFX}/alert",
+                                      "options": [ALERT_OFF] + ALERTS})
         self.disc("button", "skip", {"name": "Skip Act", "icon": "mdi:skip-next", "command_topic": f"{PFX}/skip"})
         self.disc("button", "start_over", {"name": "Start Over", "icon": "mdi:restart",
                                            "command_topic": f"{PFX}/start_over"})
@@ -444,7 +506,9 @@ class Engine:
         c.publish(f"{PFX}/brightness", str(self.brightness), retain=True)
         c.publish(f"{PFX}/act_minutes", str(self.act_minutes), retain=True)
         c.publish(f"{PFX}/porch_countdown", "ON" if self.porch_countdown else "OFF", retain=True)
-        c.publish(f"{PFX}/now_playing", ACT_NAMES[self.idx] if self.running else "Off", retain=True)
+        c.publish(f"{PFX}/alert", self.alert or ALERT_OFF, retain=True)
+        playing = self.alert if self.alert else (ACT_NAMES[self.idx] if self.running else "Off")
+        c.publish(f"{PFX}/now_playing", playing, retain=True)
         c.publish(f"{PFX}/mode", self.mode(), retain=True)
         for k in range(len(ACT_NAMES)):
             c.publish(f"{PFX}/in/{k}", "ON" if k in self.in_show else "OFF", retain=True)
@@ -467,6 +531,12 @@ class Engine:
                     self.held = ACT_NAMES.index(p)
                     self.idx = self.held
                     self.act_start = time.monotonic()
+            elif t == "alert/set":
+                kind = p if p in ALERTS else None
+                if kind != self.alert:
+                    self.alert = kind
+                    self.alert_start = time.monotonic()
+                    print(f"alert: {kind or ALERT_OFF}", flush=True)
             elif t == "skip":
                 self.held = None
                 self.next_act()
@@ -550,9 +620,17 @@ class Engine:
         slow_dt = 1.0 / max(0.5, float(o["slow_updates_per_second"]))
         streaming = False
         last_enable = last_slow = last_beat = 0.0
+        last_alert_send = 0.0
+        sent_alert = {}
         while True:
             now = time.monotonic()
             with self.lock:
+                if self.alert and now - self.alert_start >= ALERT_MAX_S:
+                    print("alert failsafe: stopped after the maximum time", flush=True)
+                    self.alert = None
+                    self.dirty = True
+                alert = self.alert
+                at = now - self.alert_start
                 running = self.running
                 if running and self.held is None and now - self.act_start >= self.act_minutes * 60:
                     self.next_act()
@@ -567,6 +645,25 @@ class Engine:
                 self.client.publish(f"{PFX}/heartbeat",
                                     datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
                                     retain=True)
+            if alert:
+                if not streaming or now - last_enable >= 10:
+                    self.gov.razer_enable(o["soffit_ip"], True)
+                    last_enable = now
+                    streaming = True
+                self.gov.razer_frame(o["soffit_ip"], alert_colors(alert, int(o["soffit_zones"]), at, False))
+                # garage and porch: send on every on/off edge (keeps the Morse timing), refresh once a second
+                refresh = now - last_alert_send >= 1.0
+                for ip, n in ((o["garage_ip"], int(o["garage_segments"])), (o["porch_ip"], int(o["porch_segments"]))):
+                    cols = alert_colors(alert, n, at, True)
+                    if refresh or sent_alert.get(ip) != cols:
+                        self.gov.segments(ip, cols)
+                        sent_alert[ip] = cols
+                if refresh:
+                    last_alert_send = now
+                time.sleep(max(0.0, frame_dt - (time.monotonic() - now)))
+                continue
+            sent_alert = {}
+            last_alert_send = 0.0
             if running:
                 if not streaming or now - last_enable >= 10:
                     self.gov.razer_enable(o["soffit_ip"], True)

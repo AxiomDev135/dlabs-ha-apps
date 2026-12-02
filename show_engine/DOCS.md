@@ -18,3 +18,15 @@ Each light must have **LAN Control** turned on in the Govee app. Nothing here us
 and no passwords or keys are stored: the MQTT login comes from the Supervisor.
 
 Flicker safety: no act flashes the whole house faster than 3 times a second.
+
+## Alert patterns (0.2.0)
+
+An **Alert** select (Off, SOS, Police) overrides the show on all three lights at full brightness,
+whether or not Running is on:
+
+- **SOS:** white flashes in Morse code (... --- ...), unit 0.4 s, one SOS every 13.6 s.
+- **Police:** left half red, right half blue, taking turns once a second (roofline double-flashes).
+
+When the alert goes back to Off the show carries on if Running is on; otherwise the roofline leaves
+streaming mode and Home Assistant puts the lights back. The alert is never saved (a restart starts at
+Off) and it stops by itself after 60 minutes as a failsafe. No side flashes more than 3 times a second.

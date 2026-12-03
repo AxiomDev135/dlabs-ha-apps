@@ -39,7 +39,7 @@ ROTATION = "Show rotation"
 ALERT_OFF = "Off"
 ALERTS = ["SOS", "Police"]
 ALERT_MAX_S = 3600  # failsafe: an alert stops by itself after 60 minutes
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 
 
 # --------------------------------------------------------------------------- helpers
@@ -117,8 +117,10 @@ def a_gold_rush(x, t, i, n):
 
 
 def a_candy_cane(x, t, i, n):
-    pos = x * 27
-    return RED if int((pos + t * 4) // 3) % 2 == 0 else WHITE
+    # stripes are whole pods (3 on the 60-pod roofline, 1 on the porch and garage); the crawl
+    # crosses each run in about 7 s whatever its length
+    w = max(1, n // 20)
+    return RED if int((i + t * n / 6.75) // w) % 2 == 0 else WHITE
 
 
 def a_rainbow(x, t, i, n):
@@ -139,13 +141,12 @@ def a_north_star(x, t, i, n):
 
 def a_tree_lights(x, t, i, n):
     pal = [RED, GREEN, BLUE, ORANGE, (255, 200, 120)]
-    c = pal[int(x * 27) % 5]
+    c = pal[i % 5]  # one bulb color per pod, like a real C9 string
     return scale(c, 0.85 + 0.15 * math.sin(t * 0.8 + i))
 
 
 def a_garland(x, t, i, n):
-    pos = int(x * 27)
-    if pos % 6 == 0:
+    if i % 6 == 0:  # a red bow every 6th pod
         return RED
     return add(DGREEN, scale(GOLD, 0.8 * twinkle(i, t, 0.6, 0.35, 0.7)))
 
@@ -167,8 +168,9 @@ def a_aurora(x, t, i, n):
 
 
 def a_peppermint(x, t, i, n):
-    d = abs(x - 0.5) * 27
-    return RED if int((d - t * 3) // 2) % 2 == 0 else WHITE
+    w = max(1, round(n / 30))  # 2-pod stripes on the roofline, 1 on the porch and garage
+    d = abs(i - (n - 1) / 2)
+    return RED if int((d - t * 3 * n / 27) // w) % 2 == 0 else WHITE
 
 
 def a_icicle(x, t, i, n):
@@ -226,17 +228,15 @@ def a_ornament_drop(x, t, i, n):
     cyc = math.floor(t / per)
     f = (t - cyc * per) / (per * 0.8)
     pal = [RED, GOLD, BLUE, GREEN, PURPLE, WHITE]
-    slot = int(x * 27)
-    filled = f * 27
-    if (27 - slot) <= filled:
-        return pal[int(h01(slot, cyc) * len(pal))]
+    filled = f * n  # one ornament per pod, stacking up from the far end
+    if (n - i) <= filled:
+        return pal[int(h01(i, cyc) * len(pal))]
     return scale(WARM, 0.08)
 
 
 def a_holly(x, t, i, n):
-    pos = int(x * 27)
-    if pos % 5 in (0, 1):
-        return scale(RED, 0.7 + 0.3 * math.sin(t * 1.2 + pos))
+    if i % 5 in (0, 1):  # 2 red berries, 3 green leaves, per pod
+        return scale(RED, 0.7 + 0.3 * math.sin(t * 1.2 + i))
     return DGREEN
 
 

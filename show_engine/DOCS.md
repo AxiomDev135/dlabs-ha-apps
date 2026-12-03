@@ -39,3 +39,23 @@ whether or not Running is on:
 When the alert goes back to Off the show carries on if Running is on; otherwise the lights leave
 streaming mode and Home Assistant puts the lights back. The alert is never saved (a restart starts at
 Off) and it stops by itself after 60 minutes as a failsafe. No side flashes more than 3 times a second.
+
+## Design Center (0.4.0)
+
+Lets the dashboard drive every pod by hand. New in Home Assistant: **Look** (select: Off or a saved
+look), **Saved Looks** and **Design** (diagnostic sensors whose attributes hold the colors).
+
+MQTT topics under `dlabs/show_engine/`:
+
+- `design/set`: JSON `{"roof": [60 hex colors], "garage": [20], "porch": [12], "fx": "Static", "speed": 40, "depth": 60, "dir": 1}`.
+  Plays right away on all three lights. A shorter color list repeats to fill the run.
+  Motions: Static, Chase, Twinkle, Breathe, Wave, Sparkle, Rainbow, Fade.
+- `design/clear`: ends the live design. A live design also ends by itself 30 minutes after its last change.
+- `look/set`: name of a saved look (or `Off`). A look plays until it is set back to Off.
+- `looks/save`: the same JSON as `design/set` plus `"name"`. Up to 60 looks, kept in `/data/looks.json`.
+- `looks/delete`: the look's name.
+- `locate/set`: JSON `{"pods": ["roof:3", "porch:0"], "seconds": 3}` flashes those pods white twice a
+  second during a design or look (max 10 s).
+
+Priority: Alert > live design > look > show. Brightness applies to designs and looks too. When a design
+or look ends and Running is off, the lights leave streaming mode as before.

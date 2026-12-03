@@ -17,6 +17,11 @@ Alert patterns (0.2.0): an "Alert" select (Off, SOS, Police) overrides the show 
 lights at full brightness, whether or not Running is on. When the alert ends the show carries on if
 Running is on; otherwise the lights are released and Home Assistant puts them back. An alert stops by
 itself after ALERT_MAX_S as a failsafe.
+
+Design Center (0.4.0): Home Assistant can send a hand-made design (one color per pod, plus one of 8
+motions) on design/set, play a saved look with the Look select, save and delete looks, and flash chosen
+pods white (locate). Priority: alert > live design > look > show. A live design stops by itself
+DESIGN_IDLE_S after its last change; a look plays until the Look select goes back to Off.
 """
 import base64
 import datetime
@@ -39,7 +44,14 @@ ROTATION = "Show rotation"
 ALERT_OFF = "Off"
 ALERTS = ["SOS", "Police"]
 ALERT_MAX_S = 3600  # failsafe: an alert stops by itself after 60 minutes
-VERSION = "0.3.1"
+VERSION = "0.4.0"
+LOOKS_PATH = "/data/looks.json"
+LOOK_OFF = "Off"
+DESIGN_IDLE_S = 1800  # failsafe: a live Design Center session stops 30 min after its last change
+LOCATE_MAX_S = 10
+MAX_LOOKS = 60
+FX = ["Static", "Chase", "Twinkle", "Breathe", "Wave", "Sparkle", "Rainbow", "Fade"]
+LIGHTS = ("roof", "garage", "porch")
 
 
 # --------------------------------------------------------------------------- helpers
@@ -327,6 +339,71 @@ def slug(name):
     return "".join(ch if ch.isalnum() else "_" for ch in name.lower()).strip("_").replace("__", "_")
 
 
+# --------------------------------------------------------------------------- Design Center
+def hexrgb(h):
+    h = str(h).strip().lstrip("#")
+    if len(h) != 6:
+        raise ValueError(h)
+    return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+
+
+def parse_design(d, counts):
+    """Validate a design dict. counts = {"roof": 60, ...}. Returns a clean dict or raises ValueError."""
+    if not isinstance(d, dict):
+        raise ValueError("design must be an object")
+    out = {}
+    for k in LIGHTS:
+        cols = d.get(k)
+        if not isinstance(cols, list) or not cols:
+            raise ValueError(f"{k}: list of colors needed")
+        n = counts[k]
+        c = [hexrgb(x) for x in cols[:n]]
+        while len(c) < n:  # a short list repeats, so a design made for fewer pods still fills the run
+            c.append(c[len(c) % len(cols)])
+        out[k] = c
+    fx = d.get("fx", "Static")
+    out["fx"] = fx if fx in FX else "Static"
+    out["speed"] = max(1, min(100, int(float(d.get("speed", 40)))))
+    out["depth"] = max(0, min(100, int(float(d.get("depth", 60)))))
+    out["dir"] = -1 if int(float(d.get("dir", 1))) < 0 else 1
+    return out
+
+
+def design_json(name, d):
+    j = {"name": name, "fx": d["fx"], "speed": d["speed"], "depth": d["depth"], "dir": d["dir"]}
+    for k in LIGHTS:
+        j[k] = ["%02X%02X%02X" % tuple(int(v) for v in c) for c in d[k]]
+    return j
+
+
+def design_colors(d, light, t):
+    """One frame for one light. Same math as the dashboard's on-screen preview."""
+    a = d[light]
+    n = len(a)
+    k = d["speed"] / 100.0
+    dp = d["depth"] / 100.0
+    dr = d["dir"]
+    fx = d["fx"]
+    out = []
+    for i, c in enumerate(a):
+        if fx == "Chase":
+            c = a[(i - dr * int(math.floor(t * k * 12))) % n]
+        elif fx == "Twinkle":
+            c = scale(c, 1 - dp + dp * 0.35 + dp * 0.65 * twinkle(i, t, 0.4 + k * 2, 0.5, 0.9))
+        elif fx == "Breathe":
+            c = scale(c, 1 - dp * (0.5 - 0.5 * math.sin(2 * math.pi * t * k * 0.6)))
+        elif fx == "Wave":
+            c = scale(c, 1 - dp + dp * max(0.0, math.cos(2 * math.pi * (i / n * 2 - dr * t * k * 0.8))) ** 2)
+        elif fx == "Sparkle":
+            c = add(scale(c, 1 - dp * 0.4), scale(WHITE, twinkle(i, t, 1 + k * 3, 0.25, 0.35) * dp))
+        elif fx == "Rainbow":
+            c = mix(c, hsv(i / n - dr * t * k * 0.3), dp)
+        elif fx == "Fade":
+            c = mix(c, a[(i + int(t * k * 2)) % n], 0.5 + 0.5 * math.sin(2 * math.pi * t * k * 0.4))
+        out.append(c)
+    return out
+
+
 # --------------------------------------------------------------------------- Govee LAN
 class Govee:
     def __init__(self):
@@ -407,7 +484,15 @@ class Engine:
         self.in_show = set(DEFAULT_IN)
         self.alert = None  # "SOS", "Police" or None; never saved, so a restart starts with no alert
         self.alert_start = time.monotonic()
+        self.design = None  # live design from the Design Center (never saved)
+        self.design_touch = time.monotonic()
+        self.design_t0 = time.monotonic()
+        self.looks = {}  # name -> clean design
+        self.look = None  # name of the saved look playing, or None
+        self.look_t0 = time.monotonic()
+        self.locate = None  # (set of (light, index), until)
         self.load()
+        self.load_looks()
         self.gov = Govee()
         self.client = None
         self.dirty = True
@@ -424,6 +509,31 @@ class Engine:
                 self.in_show = {ACT_NAMES.index(n) for n in names if n in ACT_NAMES}
         except (OSError, ValueError):
             pass
+
+    def counts(self):
+        o = self.o
+        return {"roof": int(o["soffit_zones"]), "garage": int(o["garage_segments"]), "porch": int(o["porch_segments"])}
+
+    def load_looks(self):
+        try:
+            raw = json.load(open(LOOKS_PATH))
+        except (OSError, ValueError):
+            return
+        for j in raw if isinstance(raw, list) else []:
+            try:
+                name = str(j["name"]).strip()[:40]
+                if name and name != LOOK_OFF:
+                    self.looks[name] = parse_design(j, self.counts())
+            except (KeyError, ValueError, TypeError):
+                continue
+
+    def save_looks(self):
+        try:
+            with open(LOOKS_PATH + ".tmp", "w") as f:
+                json.dump([design_json(n, d) for n, d in self.looks.items()], f)
+            os.replace(LOOKS_PATH + ".tmp", LOOKS_PATH)
+        except OSError as e:
+            print(f"looks save failed: {e}", flush=True)
 
     def save(self):
         s = {
@@ -460,6 +570,10 @@ class Engine:
     def mode(self):
         if self.alert:
             return "alert"
+        if self.design is not None:
+            return "design"
+        if self.look is not None:
+            return "look"
         if not self.running:
             return "off"
         return "hold" if self.held is not None else "show"
@@ -503,6 +617,15 @@ class Engine:
         self.disc("sensor", "mode", {"name": "Mode", "icon": "mdi:state-machine", "state_topic": f"{PFX}/mode"})
         self.disc("sensor", "heartbeat", {"name": "Heartbeat", "device_class": "timestamp",
                                           "state_topic": f"{PFX}/heartbeat", "entity_category": "diagnostic"})
+        self.disc("select", "look", {"name": "Look", "icon": "mdi:palette",
+                                     "command_topic": f"{PFX}/look/set", "state_topic": f"{PFX}/look",
+                                     "options": [LOOK_OFF] + list(self.looks)})
+        self.disc("sensor", "looks", {"name": "Saved Looks", "icon": "mdi:palette-swatch",
+                                      "state_topic": f"{PFX}/looks_count",
+                                      "json_attributes_topic": f"{PFX}/looks", "entity_category": "diagnostic"})
+        self.disc("sensor", "design", {"name": "Design", "icon": "mdi:draw",
+                                       "state_topic": f"{PFX}/design_state",
+                                       "json_attributes_topic": f"{PFX}/design", "entity_category": "diagnostic"})
         for k, name in enumerate(ACT_NAMES):
             self.disc("switch", f"in_{slug(name)}", {"name": f"In Show {name}", "icon": "mdi:playlist-check",
                                                      "command_topic": f"{PFX}/in/{k}/set",
@@ -519,7 +642,21 @@ class Engine:
         c.publish(f"{PFX}/act_minutes", str(self.act_minutes), retain=True)
         c.publish(f"{PFX}/porch_countdown", "ON" if self.porch_countdown else "OFF", retain=True)
         c.publish(f"{PFX}/alert", self.alert or ALERT_OFF, retain=True)
-        playing = self.alert if self.alert else (ACT_NAMES[self.idx] if self.running else "Off")
+        c.publish(f"{PFX}/look", self.look or LOOK_OFF, retain=True)
+        c.publish(f"{PFX}/looks_count", str(len(self.looks)), retain=True)
+        c.publish(f"{PFX}/looks", json.dumps({"looks": [design_json(n, d) for n, d in self.looks.items()]}),
+                  retain=True)
+        c.publish(f"{PFX}/design_state", "live" if self.design is not None else "off", retain=True)
+        c.publish(f"{PFX}/design", json.dumps(design_json("Design", self.design) if self.design else {}),
+                  retain=True)
+        if self.alert:
+            playing = self.alert
+        elif self.design is not None:
+            playing = "Design Center"
+        elif self.look is not None:
+            playing = self.look
+        else:
+            playing = ACT_NAMES[self.idx] if self.running else "Off"
         c.publish(f"{PFX}/now_playing", playing, retain=True)
         c.publish(f"{PFX}/mode", self.mode(), retain=True)
         for k in range(len(ACT_NAMES)):
@@ -549,6 +686,63 @@ class Engine:
                     self.alert = kind
                     self.alert_start = time.monotonic()
                     print(f"alert: {kind or ALERT_OFF}", flush=True)
+            elif t == "design/set":
+                try:
+                    d = parse_design(json.loads(p), self.counts())
+                except (ValueError, TypeError) as e:
+                    print(f"design ignored: {e}", flush=True)
+                    return
+                if self.design is None:
+                    self.design_t0 = time.monotonic()
+                    print("design: live", flush=True)
+                self.design = d
+                self.design_touch = time.monotonic()
+            elif t == "design/clear":
+                if self.design is not None:
+                    print("design: cleared", flush=True)
+                self.design = None
+            elif t == "look/set":
+                name = p if p in self.looks else None
+                if name != self.look:
+                    self.look = name
+                    self.look_t0 = time.monotonic()
+                    print(f"look: {name or LOOK_OFF}", flush=True)
+            elif t == "looks/save":
+                try:
+                    j = json.loads(p)
+                    name = str(j.get("name", "")).strip()[:40]
+                    if not name or name == LOOK_OFF:
+                        raise ValueError("name needed")
+                    d = parse_design(j, self.counts())
+                except (ValueError, TypeError, AttributeError) as e:
+                    print(f"look save ignored: {e}", flush=True)
+                    return
+                if name not in self.looks and len(self.looks) >= MAX_LOOKS:
+                    print("look save ignored: too many looks", flush=True)
+                    return
+                self.looks[name] = d
+                self.save_looks()
+                self.announce()  # refresh the Look select's options
+            elif t == "looks/delete":
+                if p in self.looks:
+                    del self.looks[p]
+                    if self.look == p:
+                        self.look = None
+                    self.save_looks()
+                    self.announce()
+            elif t == "locate/set":
+                try:
+                    j = json.loads(p)
+                    pods = set()
+                    for key in j.get("pods", []):
+                        light, idx = str(key).split(":")
+                        if light in LIGHTS:
+                            pods.add((light, int(idx)))
+                    secs = max(1.0, min(LOCATE_MAX_S, float(j.get("seconds", 3))))
+                except (ValueError, TypeError, AttributeError) as e:
+                    print(f"locate ignored: {e}", flush=True)
+                    return
+                self.locate = (pods, time.monotonic() + secs) if pods else None
             elif t == "skip":
                 self.held = None
                 self.next_act()
@@ -588,6 +782,10 @@ class Engine:
         client.subscribe(f"{PFX}/in/+/set")
         client.subscribe(f"{PFX}/skip")
         client.subscribe(f"{PFX}/start_over")
+        client.subscribe(f"{PFX}/design/set")
+        client.subscribe(f"{PFX}/design/clear")
+        client.subscribe(f"{PFX}/looks/save")
+        client.subscribe(f"{PFX}/looks/delete")
         self.announce()
 
     def connect(self):
@@ -664,8 +862,19 @@ class Engine:
                     print("alert failsafe: stopped after the maximum time", flush=True)
                     self.alert = None
                     self.dirty = True
+                if self.design is not None and now - self.design_touch >= DESIGN_IDLE_S:
+                    print("design failsafe: stopped after 30 min without a change", flush=True)
+                    self.design = None
+                    self.dirty = True
+                if self.locate and now >= self.locate[1]:
+                    self.locate = None
                 alert = self.alert
                 at = now - self.alert_start
+                design = self.design
+                dt0 = self.design_t0
+                look = self.looks.get(self.look) if self.look else None
+                lt0 = self.look_t0
+                locate = self.locate
                 running = self.running
                 if running and self.held is None and now - self.act_start >= self.act_minutes * 60:
                     self.next_act()
@@ -699,6 +908,30 @@ class Engine:
                 continue
             sent_alert = {}
             last_alert_send = 0.0
+            if design is not None or look is not None:
+                ensure_stream(now)
+                d, t0 = (design, dt0) if design is not None else (look, lt0)
+                b = self.brightness / 100.0
+                names = {self.o["soffit_ip"]: "roof", self.o["garage_ip"]: "garage", self.o["porch_ip"]: "porch"}
+                slow_due = now - last_slow >= slow_dt
+                if slow_due:
+                    last_slow = now
+                for ip, n, st in lights:
+                    if not st and not slow_due:
+                        continue
+                    light = names[ip]
+                    cols = [scale(c, b) for c in design_colors(d, light, now - t0)]
+                    if locate:
+                        flash = int((now * 4)) % 2 == 0
+                        for (lt, k) in locate[0]:
+                            if lt == light and 0 <= k < n:
+                                cols[k] = WHITE if flash else BLACK
+                    if st:
+                        self.gov.razer_frame(ip, cols)
+                    else:
+                        self.gov.segments(ip, cols)
+                time.sleep(max(0.0, frame_dt - (time.monotonic() - now)))
+                continue
             if running:
                 ensure_stream(now)
                 slow_due = now - last_slow >= slow_dt

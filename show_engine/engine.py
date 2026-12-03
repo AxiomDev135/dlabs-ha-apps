@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
 """DLabs Show Engine.
 
-Renders a holiday light show and sends it to three Govee lights over the local network:
-  - roofline (H805A): LAN "razer" streaming frames, ~20 fps
-  - garage (H70A1) and porch (H705D): LAN "ptReal" segment-color packets, ~2 updates/s
+Renders a holiday light show and sends it to three Govee lights over the local network.
+0.3.0: all three lights take LAN "razer" streaming frames (~20 fps), one color per pod/zone:
+  - roofline (H805A): 60 pods
+  - porch (H705D): 12 pods
+  - garage strip (H70A1): 20 zones
+(counts proven live 2026-12-02; a frame with more colors than the light has is ignored).
+Garage and porch can fall back to the slow "ptReal" segment packets (~2 updates/s) with
+garage_mode / porch_mode = segments. Streaming is enabled ONCE when it starts: re-sending the
+enable makes the light jump back to its own look for a split second (optional keepalive:
+reenable_seconds, 0 = never).
 Control and status go through MQTT (Home Assistant MQTT discovery). Starts with Running OFF.
 
 Alert patterns (0.2.0): an "Alert" select (Off, SOS, Police) overrides the show and plays on all three
@@ -32,7 +39,7 @@ ROTATION = "Show rotation"
 ALERT_OFF = "Off"
 ALERTS = ["SOS", "Police"]
 ALERT_MAX_S = 3600  # failsafe: an alert stops by itself after 60 minutes
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 
 # --------------------------------------------------------------------------- helpers
@@ -333,15 +340,20 @@ class Govee:
 
     @staticmethod
     def _razer(cmd, data):
-        body = bytes([0xBB, 0x00, len(data), cmd]) + bytes(data)
+        body = bytes([0xBB, (len(data) >> 8) & 0xFF, len(data) & 0xFF, cmd]) + bytes(data)
         x = 0
         for b in body:
             x ^= b
         return body + bytes([x])
 
-    def razer_enable(self, ip, on):
+    def razer_enable(self, ip, on, copies=3):
+        """Sent 3 times: the porch Wi-Fi drops packets, and one lost enable would leave it dark."""
         raw = self._razer(0xB1, [0x01 if on else 0x00])
-        self._send(ip, {"msg": {"cmd": "razer", "data": {"pt": base64.b64encode(raw).decode()}}})
+        msg = {"msg": {"cmd": "razer", "data": {"pt": base64.b64encode(raw).decode()}}}
+        for k in range(copies):
+            self._send(ip, msg)
+            if k < copies - 1:
+                time.sleep(0.03)
 
     def razer_frame(self, ip, colors):
         data = [0x00, len(colors)]
@@ -614,14 +626,37 @@ class Engine:
             out.append(scale(f(x, tt, i, n), b))
         return out
 
+    def lights(self):
+        """(ip, count, streams) for roofline, garage, porch. Roofline always streams."""
+        o = self.o
+        return [
+            (o["soffit_ip"], int(o["soffit_zones"]), True),
+            (o["garage_ip"], int(o["garage_segments"]), o.get("garage_mode", "stream") == "stream"),
+            (o["porch_ip"], int(o["porch_segments"]), o.get("porch_mode", "stream") == "stream"),
+        ]
+
     def run(self):
         o = self.o
         frame_dt = 1.0 / max(5, int(o["fps"]))
         slow_dt = 1.0 / max(0.5, float(o["slow_updates_per_second"]))
+        reenable = float(o.get("reenable_seconds", 0) or 0)
+        lights = self.lights()
+        stream_ips = [ip for ip, _, st in lights if st]
+        print("lights: " + ", ".join(f"{ip} {n} {'stream' if st else 'segments'}" for ip, n, st in lights),
+              flush=True)
         streaming = False
         last_enable = last_slow = last_beat = 0.0
         last_alert_send = 0.0
         sent_alert = {}
+
+        def ensure_stream(now):
+            nonlocal streaming, last_enable
+            if not streaming or (reenable > 0 and now - last_enable >= reenable):
+                for ip in stream_ips:
+                    self.gov.razer_enable(ip, True)
+                last_enable = now
+                streaming = True
+
         while True:
             now = time.monotonic()
             with self.lock:
@@ -646,18 +681,18 @@ class Engine:
                                     datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
                                     retain=True)
             if alert:
-                if not streaming or now - last_enable >= 10:
-                    self.gov.razer_enable(o["soffit_ip"], True)
-                    last_enable = now
-                    streaming = True
-                self.gov.razer_frame(o["soffit_ip"], alert_colors(alert, int(o["soffit_zones"]), at, False))
-                # garage and porch: send on every on/off edge (keeps the Morse timing), refresh once a second
+                ensure_stream(now)
+                # streaming lights get every frame; segment lights get every on/off edge (keeps the
+                # Morse timing) plus a refresh once a second
                 refresh = now - last_alert_send >= 1.0
-                for ip, n in ((o["garage_ip"], int(o["garage_segments"])), (o["porch_ip"], int(o["porch_segments"]))):
-                    cols = alert_colors(alert, n, at, True)
-                    if refresh or sent_alert.get(ip) != cols:
-                        self.gov.segments(ip, cols)
-                        sent_alert[ip] = cols
+                for ip, n, st in lights:
+                    if st:
+                        self.gov.razer_frame(ip, alert_colors(alert, n, at, False))
+                    else:
+                        cols = alert_colors(alert, n, at, True)
+                        if refresh or sent_alert.get(ip) != cols:
+                            self.gov.segments(ip, cols)
+                            sent_alert[ip] = cols
                 if refresh:
                     last_alert_send = now
                 time.sleep(max(0.0, frame_dt - (time.monotonic() - now)))
@@ -665,25 +700,31 @@ class Engine:
             sent_alert = {}
             last_alert_send = 0.0
             if running:
-                if not streaming or now - last_enable >= 10:
-                    self.gov.razer_enable(o["soffit_ip"], True)
-                    last_enable = now
-                    streaming = True
-                self.gov.razer_frame(o["soffit_ip"], self.render(act, int(o["soffit_zones"]), t, False))
-                if now - last_slow >= slow_dt:
+                ensure_stream(now)
+                slow_due = now - last_slow >= slow_dt
+                if slow_due:
                     last_slow = now
-                    self.gov.segments(o["garage_ip"], self.render(act, int(o["garage_segments"]), t, True))
-                    pn = int(o["porch_segments"])
-                    cd = self.countdown_frame(pn, t) if (self.porch_countdown and t < 10) else None
+                porch_ip = o["porch_ip"]
+                for ip, n, st in lights:
+                    if not st and not slow_due:
+                        continue
+                    cd = None
+                    if ip == porch_ip and self.porch_countdown and t < 10:
+                        cd = self.countdown_frame(n, t)
                     if cd:
                         b = self.brightness / 100.0
-                        self.gov.segments(o["porch_ip"], [scale(c, b) for c in cd])
+                        cols = [scale(c, b) for c in cd]
                     else:
-                        self.gov.segments(o["porch_ip"], self.render(act, pn, t, True))
+                        cols = self.render(act, n, t, not st)
+                    if st:
+                        self.gov.razer_frame(ip, cols)
+                    else:
+                        self.gov.segments(ip, cols)
                 time.sleep(max(0.0, frame_dt - (time.monotonic() - now)))
             else:
                 if streaming:
-                    self.gov.razer_enable(o["soffit_ip"], False)
+                    for ip in stream_ips:
+                        self.gov.razer_enable(ip, False)
                     streaming = False
                 time.sleep(0.2)
 

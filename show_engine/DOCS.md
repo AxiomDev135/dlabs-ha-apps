@@ -2,16 +2,25 @@
 
 Plays a custom light show on the outdoor Govee lights, entirely on the local network.
 
-- **Roofline (H805A):** Govee's LAN streaming mode, about 20 frames a second.
-- **Garage door (H70A1) and porch (H705D):** Govee's LAN segment-color command, about 2 updates a second
-  (these models ignore streaming frames).
+Since 0.3.0 all three lights use Govee's LAN streaming mode, about 20 frames a second, one color
+per pod or zone (counts proven live on 2026-12-02):
+
+- **Roofline (H805A):** 60 pods (`soffit_zones`).
+- **Porch (H705D):** 12 pods (`porch_segments`).
+- **Garage door strip (H70A1):** 20 zones of about 6 to 8 LEDs (`garage_segments`).
+
+A frame with more colors than the light has is ignored, so these counts must match the lights.
+`garage_mode` / `porch_mode` = `segments` falls back to the older segment-color command (about 2
+updates a second). Streaming is switched on once when the show or an alert starts: re-sending that
+command makes a light jump back to its own look for a split second. `reenable_seconds` (default 0 =
+never) adds a periodic re-send if a light ever drops out of streaming.
 
 It shows up in Home Assistant through MQTT as a device called **Show Engine** with:
 Running (on/off), Act (pick one to hold it, or "Show rotation" to resume), Skip Act, Start Over,
 Brightness, Act Minutes, Porch Countdown, one "In Show" switch per act, Now Playing, Mode and Heartbeat.
 
 The engine starts with Running **off** after every restart. A Home Assistant automation decides when
-the show runs. When Running turns off, the roofline leaves streaming mode and the lights keep their
+the show runs. When Running turns off, the lights leave streaming mode and the lights keep their
 last colors until Home Assistant sets a scene.
 
 Each light must have **LAN Control** turned on in the Govee app. Nothing here uses the Govee cloud,
@@ -27,6 +36,6 @@ whether or not Running is on:
 - **SOS:** white flashes in Morse code (... --- ...), unit 0.4 s, one SOS every 13.6 s.
 - **Police:** left half red, right half blue, taking turns once a second (roofline double-flashes).
 
-When the alert goes back to Off the show carries on if Running is on; otherwise the roofline leaves
+When the alert goes back to Off the show carries on if Running is on; otherwise the lights leave
 streaming mode and Home Assistant puts the lights back. The alert is never saved (a restart starts at
 Off) and it stops by itself after 60 minutes as a failsafe. No side flashes more than 3 times a second.

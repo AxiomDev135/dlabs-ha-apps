@@ -1,5 +1,5 @@
 name: DLabs Show Engine
-version: "0.2.0"
+version: "0.3.0"
 slug: show_engine
 description: Plays the holiday light show on the outdoor Govee lights over the local network (no cloud)
 url: https://github.com/AxiomDev135/dlabs-ha-apps/tree/main/show_engine
@@ -13,19 +13,25 @@ services:
   - mqtt:need
 options:
   soffit_ip: "10.29.3.48"
-  soffit_zones: 27
+  soffit_zones: 60
   garage_ip: "10.29.3.46"
-  garage_segments: 16
+  garage_segments: 20
+  garage_mode: stream
   porch_ip: "10.29.3.37"
-  porch_segments: 28
+  porch_segments: 12
+  porch_mode: stream
   fps: 20
   slow_updates_per_second: 2
+  reenable_seconds: 0
 schema:
   soffit_ip: str
-  soffit_zones: int(1,60)
+  soffit_zones: int(1,200)
   garage_ip: str
-  garage_segments: int(1,32)
+  garage_segments: int(1,64)
+  garage_mode: list(stream|segments)
   porch_ip: str
-  porch_segments: int(1,32)
+  porch_segments: int(1,64)
+  porch_mode: list(stream|segments)
   fps: int(5,30)
   slow_updates_per_second: float(0.5,5)
+  reenable_seconds: int(0,600)

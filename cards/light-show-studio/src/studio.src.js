@@ -5,7 +5,7 @@
    The stage is drawn from the engine's state with the same math the engine uses; it is not a camera. */
 (() => {
 'use strict';
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const BASE = '/local/light-show-studio/';
 const GEO = @@GEOM@@;
 const PFX = 'dlabs/show_engine';
@@ -19,6 +19,7 @@ const E = {
   nights: 'input_boolean.light_show_nights', stopped: 'input_boolean.light_show_stopped_tonight',
   sos: 'input_boolean.exterior_lights_sos', police: 'input_boolean.exterior_lights_police',
   sec: 'input_boolean.exterior_lights_security_active', secLast: 'input_text.exterior_lights_security_last_trigger',
+  secArm: 'input_boolean.exterior_lights_security_armed', secStart: 'input_datetime.exterior_lights_security_start', secEnd: 'input_datetime.exterior_lights_security_end',
   ap: 'input_boolean.exterior_lights_autopilot', ovr: 'input_boolean.exterior_lights_override',
   plan: 'input_text.exterior_lights_plan', last: 'input_text.exterior_lights_last_applied',
   peak: 'input_number.exterior_lights_peak_brightness', late: 'input_number.exterior_lights_late_brightness',
@@ -306,7 +307,7 @@ class LightShowStudioCard extends HTMLElement {
     <div class="panel">
       <header><h2>Safety</h2><span class="aside">Always wins over shows, looks and automations</span></header>
       <div class="safety">
-        <div class="sf" id="sf-flood"><div class="h"><span class="dot" id="fl-dot"></span>Security floodlight</div><div class="d" id="fl-d">--</div><div class="d mono foot" id="fl-last">--</div></div>
+        <div class="sf" id="sf-flood"><div class="h"><span class="dot" id="fl-dot"></span>Security floodlight</div><div class="d" id="fl-d">--</div><div class="d mono" id="fl-last">--</div><button class="hold foot" type="button" data-arm="${E.secArm}"><i></i><span>Hold to turn off</span></button></div>
         <div class="sf" id="sf-sos"><div class="h"><span class="dot"></span>SOS signal</div><div class="d">Flashes S O S in Morse on every outside light. Stops by itself after 30 min.</div><button class="hold" type="button" data-b="${E.sos}"><i></i><span>Hold to start</span></button></div>
         <div class="sf" id="sf-police"><div class="h"><span class="dot"></span>Police lights</div><div class="d">Red and blue flashes to guide responders to the house. Stops after 30 min.</div><button class="hold" type="button" data-b="${E.police}"><i></i><span>Hold to start</span></button></div>
         <div class="sf" id="sf-smoke"><div class="h"><span class="dot" id="sm-dot"></span>Smoke and CO</div><div class="d" id="sm-d">--</div><div class="d foot">Not linked to the lights.</div></div>
@@ -336,7 +337,7 @@ class LightShowStudioCard extends HTMLElement {
       if (this.on(E.stopped)) { this.call('input_boolean', 'turn_off', { entity_id: E.stopped }); this.toast('Shows are back on. In show hours it starts within 5 minutes.'); }
       else { this.call('input_boolean', 'turn_on', { entity_id: E.stopped }); this.toast('Show stopped until sunset tomorrow. Autopilot takes over.'); }
     };
-    this._wireHolds();
+    this._wireHolds(); this._wireArm();
     this._renderLooks();
   }
   async _startShow() {
@@ -352,13 +353,33 @@ class LightShowStudioCard extends HTMLElement {
     }, 1500);
   }
   _wireHolds() {
-    this.$$('.hold').forEach(b => {
+    this.$$('.hold[data-b]').forEach(b => {
       let tm, st; const fillEl = b.querySelector('i'); const id = b.dataset.b;
       const down = (e) => { e.preventDefault(); if (this.on(id)) { this.call('input_boolean', 'turn_off', { entity_id: id }); this.toast('Stopping · lights go back to how they were'); return; } st = performance.now(); const f = () => { const p = Math.min(1, (performance.now() - st) / 1200); fillEl.style.width = p * 100 + '%'; if (p >= 1) { fillEl.style.width = 0; this.call('input_boolean', 'turn_on', { entity_id: id }); this.toast((id === E.sos ? 'SOS' : 'Police lights') + ' started · stops by itself in 30 min'); return; } tm = requestAnimationFrame(f); }; tm = requestAnimationFrame(f); };
       const up = () => { cancelAnimationFrame(tm); fillEl.style.width = 0; };
       b.addEventListener('pointerdown', down); b.addEventListener('pointerup', up); b.addEventListener('pointerleave', up); b.addEventListener('pointercancel', up);
       b.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); this.call('input_boolean', this.on(id) ? 'turn_off' : 'turn_on', { entity_id: id }); } });
     });
+  }
+  /* Security floodlight off switch: hold 1.2 s to switch it off (it stays off), tap to arm it again (Jason 2026-12-08). */
+  _wireArm() {
+    this.$$('.hold[data-arm]').forEach(b => {
+      let tm, st; const fillEl = b.querySelector('i'); const id = b.dataset.arm;
+      const armMsg = () => this.toast('Floodlight armed ' + this._secWin());
+      const off = () => { const was = this.on(E.sec); this.call('input_boolean', 'turn_off', { entity_id: id }); this.toast(was ? 'Floodlight off. Lights go back to how they were, and it stays off until you turn it back on.' : 'Floodlight off. It stays off until you turn it back on.'); };
+      const down = (e) => { e.preventDefault(); if (!this.st(id)) { this.toast('Floodlight switch not found in Home Assistant'); return; } if (!this.on(id)) { this.call('input_boolean', 'turn_on', { entity_id: id }); armMsg(); return; } st = performance.now(); const f = () => { const p = Math.min(1, (performance.now() - st) / 1200); fillEl.style.width = p * 100 + '%'; if (p >= 1) { fillEl.style.width = 0; off(); return; } tm = requestAnimationFrame(f); }; tm = requestAnimationFrame(f); };
+      const up = () => { cancelAnimationFrame(tm); fillEl.style.width = 0; };
+      b.addEventListener('pointerdown', down); b.addEventListener('pointerup', up); b.addEventListener('pointerleave', up); b.addEventListener('pointercancel', up);
+      b.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); if (this.on(id)) off(); else { this.call('input_boolean', 'turn_on', { entity_id: id }); armMsg(); } } });
+    });
+  }
+  _secArmed() { return !this.st(E.secArm) || this.on(E.secArm); }
+  _tTxt(v, dflt) { if (!v || !/^\d/.test(v)) return dflt; const [h, mi] = v.split(':').map(Number); return `${h % 12 || 12}:${String(mi).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`; }
+  _secWin() { return `${this._tTxt(this.sv(E.secStart), this._dimTxt())} to ${this._tTxt(this.sv(E.secEnd), 'sunrise')}`; }
+  _syncArm() {
+    const armed = this._secArmed();
+    this.$$('.hold[data-arm]').forEach(b => { const sp = b.querySelector('span'), t = armed ? 'Hold to turn off' : 'Tap to turn back on'; if (sp.textContent !== t) sp.textContent = t; b.classList.toggle('rearm', !armed); b.setAttribute('aria-label', armed ? 'Security floodlight armed. Hold to turn it off.' : 'Security floodlight off. Tap to arm it.'); });
+    return { armed };
   }
   favs() { const raw = (this.sv(E.fav) || '').split('|').map(s => s.trim()).filter(Boolean); const out = []; for (const n of raw) { const p = PAL.find(q => q[0] === n); if (p) out.push({ name: p[0], pal: p[1] }); } return out.length ? out : ['Aurora', 'Sunset', 'Candlelight', 'Game Day', 'Fireworks', 'Fall'].map(n => ({ name: n, pal: PAL.find(p => p[0] === n)[1] })); }
   _lookCard(name, cols, sub, attrs) {
@@ -415,10 +436,10 @@ class LightShowStudioCard extends HTMLElement {
     const fl = this.$('#f-len'); if (!this._lenHold || Date.now() - this._lenHold > 4000) { const v = +this.sv(E.mins); if (!isNaN(v)) { fl.value = v; set('#f-len-v', v + ' min'); this.setP(fl); } }
     set('#tonight', this._tonightLine());
     // safety cards
-    const sec = this.on(E.sec), floodOn = this.on(E.flood);
-    this.$('#fl-dot').className = 'dot ' + (sec ? 'red' : floodOn ? 'live' : '');
+    const sec = this.on(E.sec), floodOn = this.on(E.flood), armed = this._syncArm().armed;
+    this.$('#fl-dot').className = 'dot ' + (sec ? 'red' : floodOn && armed ? 'live' : '');
     this.$('#sf-flood').classList.toggle('active', sec);
-    set('#fl-d', sec ? 'On now: every outside light at full white. Back to normal 5 min after the last detection.' : floodOn ? `Armed ${this._dimTxt()} to sunrise. Person or vehicle on the Front Yard or Lower Deck camera turns every light full white for 5 min.` : 'Switched off.');
+    set('#fl-d', sec ? 'On now: every outside light at full white. Back to normal 5 min after the last detection.' : !floodOn ? 'Its automation is switched off in Settings.' : !armed ? 'Switched off. It will not come on until you turn it back on.' : `Armed ${this._secWin()} (stops at sunrise if sooner). Person or vehicle on the Front Yard or Lower Deck camera turns every light full white for 5 min.`);
     set('#fl-last', 'Last: ' + (this.sv(E.secLast) || '--'));
     [[E.sos, '#sf-sos'], [E.police, '#sf-police']].forEach(([id, sel]) => { const on = this.on(id), c = this.$(sel); c.classList.toggle('active', on); c.querySelector('.dot').className = 'dot ' + (on ? 'red' : ''); const sp = c.querySelector('.hold span'); const t = on ? 'Tap to stop' : 'Hold to start'; if (sp.textContent !== t) sp.textContent = t; });
     const alarms = E.smoke.filter(([, s, c]) => this.on(s) || this.on(c)).map(a => a[0]);
@@ -654,6 +675,15 @@ class LightShowStudioCard extends HTMLElement {
           <div class="lvl" id="lv4"><div class="k">4</div><div class="t">Light show nights<small id="lv4s">--</small></div><div class="st">--</div></div>
           <div class="lvl" id="lv5"><div class="k">5</div><div class="t">Autopilot<small>Holidays, family events, weather, season look</small></div><div class="st">--</div></div>
         </div>
+        <div class="sub"><b>Security floodlight</b><span id="sec-st">--</span></div>
+        <div class="secw">
+          <div class="two">
+            <label class="field"><span>Armed from</span><input type="time" id="sec-start" step="300" aria-label="Floodlight armed from"></label>
+            <label class="field"><span>Until</span><input type="time" id="sec-end" step="300" aria-label="Floodlight armed until"></label>
+          </div>
+          <div class="np-sub" id="sec-d">--</div>
+          <button class="hold" type="button" data-arm="${E.secArm}"><i></i><span>Hold to turn off</span></button>
+        </div>
         <div class="sub"><b>Autopilot rules</b></div>
         <div class="rows">
           <div class="row"><div class="t">Autopilot<small>Picks the outside look when no show is playing</small></div><button class="switch" role="switch" data-e="${E.ap}" aria-label="Autopilot"></button></div>
@@ -700,6 +730,8 @@ class LightShowStudioCard extends HTMLElement {
     dm.onchange = () => { const v = +dm.value, h = Math.floor(v / 2), mi = v % 2 ? 30 : 0; this.call('input_datetime', 'set_datetime', { entity_id: E.dim, time: `${String(h).padStart(2, '0')}:${mi ? '30' : '00'}:00` }); dm._hold = Date.now(); };
     ['#w-when', '#w-at', '#w-on', '#w-play', '#w-for', '#w-then'].forEach(s => this.$(s).onchange = () => this._sentence());
     this.$('#w-save').onclick = () => this._createAuto();
+    this._wireArm();
+    [['#sec-start', E.secStart], ['#sec-end', E.secEnd]].forEach(([sel, id]) => { const t = this.$(sel); const busy = () => { t._hold = Date.now() + 60000; }; t.onfocus = busy; t.oninput = busy; t.onblur = () => { t._hold = Date.now(); }; t.onchange = () => { t._hold = Date.now() + 4000; if (!t.value) return; if (!this.st(id)) { this.toast('Arming time not found in Home Assistant'); return; } this.call('input_datetime', 'set_datetime', { entity_id: id, time: t.value + ':00' }).then(() => setTimeout(() => this.toast('Floodlight armed ' + this._secWin()), 400)); }; });
     this._fillPlay(); this._sentence();
   }
   _fillPlay() {
@@ -774,6 +806,10 @@ class LightShowStudioCard extends HTMLElement {
     this._syncSwitches(); this._fillPlay(); this._renderMine();
     const hold = (r) => r._hold && Date.now() - r._hold < 4000;
     [['#pk', E.peak, v => v + '%'], ['#lt', E.late, v => v + '%']].forEach(([s, id, f]) => { const r = this.$(s), v = +this.sv(id); if (!hold(r) && !isNaN(v)) { r.value = v; this.$(s + '-v').textContent = f(Math.round(v)); this.setP(r); } });
+    const { armed } = this._syncArm(), secOn = this.on(E.sec);
+    [['#sec-start', E.secStart], ['#sec-end', E.secEnd]].forEach(([sel, id]) => { const t = this.$(sel), v = this.sv(id); if (t && !(t._hold && Date.now() - t._hold < 4000) && v && /^\d/.test(v) && t.value !== v.slice(0, 5)) t.value = v.slice(0, 5); });
+    this.$('#sec-st').textContent = secOn ? 'On now' : armed ? 'Armed' : 'Off';
+    this.$('#sec-d').textContent = !armed ? 'Switched off. A person or car on camera will not turn the lights on until you tap below.' : `Person or vehicle on the Front Yard or Lower Deck camera, ${this._secWin()}, turns every outside light full white for 5 min. Only after dark: stops at sunrise if that comes first.`;
     const dm = this.$('#dm'), d = this.sv(E.dim); if (!hold(dm) && d) { const [h, mi] = d.split(':').map(Number); dm.value = h * 2 + (mi >= 30 ? 1 : 0); this.$('#dm-v').textContent = this._dimTxt(); this.setP(dm); }
     const plan = (this.sv(E.plan) || '').split('|'), theme = this.sv(E.theme);
     this.$('#r-hol').textContent = 'Today: ' + (theme && theme !== 'none' && theme !== 'unknown' ? theme.replace(/_/g, ' ') : 'no holiday');
@@ -783,7 +819,7 @@ class LightShowStudioCard extends HTMLElement {
     const m = this.mode(), run = this.on(E.run), sos = this.on(E.sos), pol = this.on(E.police), sec = this.on(E.sec);
     const setL = (id, txt, win) => { const el = this.$(id); el.querySelector('.st').textContent = txt; el.classList.toggle('win', !!win); };
     const safe = sos || pol || sec;
-    setL('#lv1', sos ? 'SOS on' : pol ? 'Police on' : sec ? 'Floodlight on' : 'Standing by', safe);
+    setL('#lv1', sos ? 'SOS on' : pol ? 'Police on' : sec ? 'Floodlight on' : this._secArmed() ? 'Standing by' : 'Floodlight off', safe);
     const mine = this._mine();
     setL('#lv2', m === 'design' ? 'Live design' : m === 'look' ? (this.sv(eLook(this._hass)) || 'Look') : `${mine.filter(s => s.state === 'on').length} automations on`, !safe && (m === 'design' || m === 'look'));
     setL('#lv3', this.on(E.moments) ? 'Ready' : 'Off', false);
@@ -802,10 +838,10 @@ class LightShowStudioCard extends HTMLElement {
     const H = (h) => ((h - 12 + 24) % 24) / 24 * 100, band = (a, b, c, t, fg) => { const L = H(a), Wd = ((H(b) || 100) - L); return Wd > 0 ? `<div class="band" style="left:${L}%;width:${Wd}%;background:${c};color:${fg || 'var(--fg)'}">${esc(t)}</div>` : ''; };
     const plan = (this.sv(E.plan) || '').split('|'), late = Math.round(+this.sv(E.late) || 0);
     const showOn = this.on(E.nights) && !this.on(E.stopped);
-    const sig = [ss.toFixed(2), sr.toFixed(2), dim, plan[0], late, showOn, now.getMinutes()].join('|'); if (sig === this._tlSig) return; this._tlSig = sig;
+    const sig = [ss.toFixed(2), sr.toFixed(2), dim, plan[0], late, showOn, now.getMinutes(), this._secArmed(), this.sv(E.secStart)].join('|'); if (sig === this._tlSig) return; this._tlSig = sig;
     this.$('#tl').innerHTML = band(12, ss, 'var(--s2)', 'Daylight · lights off', 'var(--fg3)')
       + band(ss, dim, showOn ? 'var(--accent)' : '#3A2A12', showOn ? 'Light show' : (plan[0] || 'Autopilot') + ' look', showOn ? 'var(--accent-ink)' : '#F4C98A')
-      + band(dim, sr, '#3A2A12', `${plan[0] || 'Autopilot'} look · ${late}% · floodlight armed`, '#F4C98A')
+      + band(dim, sr, '#3A2A12', `${plan[0] || 'Autopilot'} look · ${late}% · ${this._secArmed() ? 'floodlight armed from ' + this._tTxt(this.sv(E.secStart), this._dimTxt()) : 'floodlight off'}`, '#F4C98A')
       + band(sr, 12, 'var(--s2)', 'Off', 'var(--fg3)')
       + `<div class="nowl" style="left:${H(hr(now))}%"></div><div class="ticks"><span>Noon</span><span>3 PM</span><span>6 PM</span><span>9 PM</span><span>12 AM</span><span>3 AM</span><span>6 AM</span><span>9 AM</span><span>Noon</span></div>`;
   }

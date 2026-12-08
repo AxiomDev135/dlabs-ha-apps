@@ -44,3 +44,6 @@
 .stage.sm{margin:12px 0 0}
 .field input[type=time]{color-scheme:dark}
 select optgroup{color:var(--fg3)}
+.secw{display:grid;gap:8px}
+.secw .hold{margin-top:2px}
+.hold.rearm{border-style:dashed;color:var(--fg2)}
